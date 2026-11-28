@@ -132,6 +132,9 @@ dmypy.json
 # Application logs
 photo_uploader.log
 *.log
+# Runtime log directory: photo_uploader.log plus its rotated backups (*.log.1 .. .3)
+# do not match *.log, so ignore the directory itself.
+logs/
 
 # Upload directory (users' photos - don't commit these!)
 uploads/
