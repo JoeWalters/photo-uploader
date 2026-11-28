@@ -12,6 +12,7 @@ from pathlib import Path
 from werkzeug.utils import secure_filename
 from flask import Flask, request, redirect, render_template, url_for, send_from_directory, flash, jsonify
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 try:
     from PIL import Image, ExifTags
@@ -23,14 +24,18 @@ except ImportError:
     sys.exit(1)
 
 # Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('photo_uploader.log'),
-        logging.StreamHandler()
-    ]
-)
+LOG_DIR = Path(__file__).parent / 'logs'   # /app/logs in the image (mounted); ./logs locally
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
+_handlers = [logging.StreamHandler()]      # Docker/user sees this on stdout
+try:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _handlers.append(RotatingFileHandler(
+        LOG_DIR / 'photo_uploader.log', maxBytes=5_000_000, backupCount=3))
+except OSError as e:                       # read-only mount: keep serving, log to stdout only
+    print(f"warning: cannot write {LOG_DIR}/photo_uploader.log ({e}); logging to stdout only",
+          file=sys.stderr)
+
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=_handlers)
 logger = logging.getLogger(__name__)
 
 def get_actual_upload_folder(config_folder_path):
@@ -1095,7 +1100,12 @@ if __name__ == '__main__':
         logger.info(f"Debug mode: {debug}")
         logger.info(f"Config file: config/config.json")
         
-        app.run(host=host, port=port, debug=debug)
+        if debug:
+            # Local development only: the Flask/Werkzeug reloader.
+            app.run(host=host, port=port, debug=True)
+        else:
+            from waitress import serve
+            serve(app, host=host, port=port, threads=8, ident='photo-uploader')
     except Exception as e:
         logger.error(f"Failed to start server: {e}")
         sys.exit(1)
