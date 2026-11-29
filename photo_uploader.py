@@ -3,14 +3,14 @@ import sys
 import logging
 import json
 import argparse
-import threading
-import time
 import uuid
 import hmac
+from urllib.parse import urlparse
 from pathlib import Path
 from werkzeug.utils import secure_filename
 from flask import Flask, request, redirect, render_template, url_for, send_from_directory, flash, jsonify
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 try:
     from PIL import Image, ExifTags
@@ -22,14 +22,18 @@ except ImportError:
     sys.exit(1)
 
 # Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('photo_uploader.log'),
-        logging.StreamHandler()
-    ]
-)
+LOG_DIR = Path(__file__).parent / 'logs'   # /app/logs in the image (mounted); ./logs locally
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
+_handlers = [logging.StreamHandler()]      # Docker/user sees this on stdout
+try:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _handlers.append(RotatingFileHandler(
+        LOG_DIR / 'photo_uploader.log', maxBytes=5_000_000, backupCount=3))
+except OSError as e:                       # read-only mount: keep serving, log to stdout only
+    print(f"warning: cannot write {LOG_DIR}/photo_uploader.log ({e}); logging to stdout only",
+          file=sys.stderr)
+
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=_handlers)
 logger = logging.getLogger(__name__)
 
 def get_actual_upload_folder(config_folder_path):
@@ -273,8 +277,30 @@ def require_basic_auth():
         return _unauthorized()
     return None
 
-# Global dictionary to track batch upload progress
-batch_upload_status = {}
+
+@app.before_request
+def same_origin_only():
+    """Reject cross-site state-changing requests.
+
+    This app has no cookies, so SameSite cannot help: a form POST from any page the
+    user happens to visit is authorised by network position alone. Compare the
+    Origin/Referer against the Host the request actually arrived on, and
+    deliberately allow requests that send neither so curl and the compose
+    healthcheck keep working.
+    """
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    origin = request.headers.get('Origin') or request.headers.get('Referer')
+    if not origin:
+        return None                      # CLI/healthcheck: no browser, no forgery
+    try:
+        host = urlparse(origin).netloc
+    except ValueError:
+        host = ''
+    if host != request.host:
+        logger.warning(f"Blocked cross-site {request.method} {request.path} from {origin}")
+        return "Cross-site request blocked", 403
+    return None
 
 # Template context processor to make version available in all templates
 @app.context_processor
@@ -507,155 +533,6 @@ def upload_file():
     except Exception as e:
         logger.error(f"Unexpected error in upload: {e}")
         return jsonify({"error": "Upload failed"}), 500
-
-def handle_batch_upload(files, batch_size=50):
-    """Handle batch upload for large number of files."""
-    try:
-        total_files = len(files)
-        total_batches = (total_files + batch_size - 1) // batch_size  # Ceiling division
-        
-        # Generate unique batch ID for tracking
-        batch_id = str(uuid.uuid4())
-        
-        # Initialize batch status
-        batch_upload_status[batch_id] = {
-            'total_files': total_files,
-            'total_batches': total_batches,
-            'current_batch': 0,
-            'uploaded': 0,
-            'skipped': 0,
-            'errors': 0,
-            'completed': False,
-            'start_time': datetime.now(),
-            'status': 'processing'
-        }
-        
-        logger.info(f"Starting batch upload {batch_id}: {total_files} files in {total_batches} batches")
-        
-        # Start batch processing in background thread for large uploads
-        if total_files > batch_size * 2:  # Use background processing for very large uploads
-            thread = threading.Thread(target=process_batch_background, args=(batch_id, files, batch_size))
-            thread.daemon = True
-            thread.start()
-            
-            # Return immediately with batch tracking info
-            flash(f"Large batch upload started ({total_files} files). Processing in background...", "info")
-            return render_template('batch_progress.html', batch_id=batch_id, total_files=total_files)
-        else:
-            # Process synchronously for moderate batches
-            return process_batch_synchronous(batch_id, files, batch_size)
-        
-    except Exception as e:
-        logger.error(f"Error in batch upload: {e}")
-        flash("An error occurred during batch upload", "error")
-        return redirect(url_for('index'))
-
-def process_batch_synchronous(batch_id, files, batch_size):
-    """Process batch upload synchronously."""
-    try:
-        status = batch_upload_status[batch_id]
-        total_batches = status['total_batches']
-        
-        # Process files in batches
-        for batch_num in range(total_batches):
-            start_idx = batch_num * batch_size
-            end_idx = min(start_idx + batch_size, len(files))
-            batch_files = files[start_idx:end_idx]
-            
-            logger.info(f"Processing batch {batch_num + 1}/{total_batches} ({len(batch_files)} files)")
-            
-            # Update status
-            status['current_batch'] = batch_num + 1
-            
-            # Process this batch
-            uploaded, skipped, errors = process_files_batch(batch_files)
-            status['uploaded'] += uploaded
-            status['skipped'] += skipped
-            status['errors'] += errors
-        
-        # Mark as completed
-        status['completed'] = True
-        status['status'] = 'completed'
-        status['end_time'] = datetime.now()
-        
-        # Provide comprehensive feedback
-        if status['uploaded'] > 0:
-            flash(f"Batch upload completed: {status['uploaded']} file(s) uploaded successfully", "success")
-        if status['skipped'] > 0:
-            flash(f"Skipped {status['skipped']} file(s) (invalid type or name)", "warning")
-        if status['errors'] > 0:
-            flash(f"Failed to upload {status['errors']} file(s)", "error")
-            
-        logger.info(f"Batch upload {batch_id} completed: {status['uploaded']} uploaded, {status['skipped']} skipped, {status['errors']} errors")
-        
-        # Clean up status after a delay (in background)
-        threading.Timer(300, lambda: batch_upload_status.pop(batch_id, None)).start()
-        
-        return redirect(url_for('index'))
-        
-    except Exception as e:
-        logger.error(f"Error in synchronous batch processing: {e}")
-        if batch_id in batch_upload_status:
-            batch_upload_status[batch_id]['status'] = 'error'
-            batch_upload_status[batch_id]['completed'] = True
-        flash("An error occurred during batch upload", "error")
-        return redirect(url_for('index'))
-
-def process_batch_background(batch_id, files, batch_size):
-    """Process batch upload in background thread."""
-    try:
-        status = batch_upload_status[batch_id]
-        total_batches = status['total_batches']
-        
-        # Process files in batches
-        for batch_num in range(total_batches):
-            start_idx = batch_num * batch_size
-            end_idx = min(start_idx + batch_size, len(files))
-            batch_files = files[start_idx:end_idx]
-            
-            logger.info(f"Background processing batch {batch_num + 1}/{total_batches} ({len(batch_files)} files)")
-            
-            # Update status
-            status['current_batch'] = batch_num + 1
-            
-            # Process this batch
-            uploaded, skipped, errors = process_files_batch(batch_files)
-            status['uploaded'] += uploaded
-            status['skipped'] += skipped
-            status['errors'] += errors
-            
-            # Small delay to prevent overwhelming the system
-            time.sleep(0.1)
-        
-        # Mark as completed
-        status['completed'] = True
-        status['status'] = 'completed'
-        status['end_time'] = datetime.now()
-            
-        logger.info(f"Background batch upload {batch_id} completed: {status['uploaded']} uploaded, {status['skipped']} skipped, {status['errors']} errors")
-        
-        # Clean up status after 5 minutes
-        threading.Timer(300, lambda: batch_upload_status.pop(batch_id, None)).start()
-        
-    except Exception as e:
-        logger.error(f"Error in background batch processing: {e}")
-        if batch_id in batch_upload_status:
-            batch_upload_status[batch_id]['status'] = 'error'
-            batch_upload_status[batch_id]['completed'] = True
-
-def process_upload_batch(files):
-    """Process a batch of files (legacy method for backward compatibility)."""
-    uploaded, skipped, errors = process_files_batch(files)
-    
-    # Provide feedback to user
-    if uploaded > 0:
-        flash(f"Successfully uploaded {uploaded} file(s)", "success")
-    if skipped > 0:
-        flash(f"Skipped {skipped} file(s) (invalid type or name)", "warning")
-    if errors > 0:
-        flash(f"Failed to upload {errors} file(s)", "error")
-
-    return redirect(url_for('index'))
 
 def process_files_batch(files):
     """Process a batch of files and return counts."""
@@ -985,38 +862,6 @@ def settings():
         error_messages=error_messages
     )
 
-@app.route('/batch-status/<batch_id>')
-def batch_status(batch_id):
-    """API endpoint to get batch upload status"""
-    if batch_id not in batch_upload_status:
-        return jsonify({'error': 'Batch not found'}), 404
-    
-    status = batch_upload_status[batch_id].copy()
-    
-    # Convert datetime objects to strings for JSON serialization
-    if 'start_time' in status:
-        status['start_time'] = status['start_time'].isoformat()
-    if 'end_time' in status:
-        status['end_time'] = status['end_time'].isoformat()
-    
-    # Calculate progress percentage
-    if status['total_batches'] > 0:
-        status['progress_percent'] = (status['current_batch'] / status['total_batches']) * 100
-    else:
-        status['progress_percent'] = 0
-    
-    return jsonify(status)
-
-@app.route('/batch-progress/<batch_id>')
-def batch_progress_page(batch_id):
-    """Page to show batch upload progress"""
-    if batch_id not in batch_upload_status:
-        flash("Batch upload not found or expired", "error")
-        return redirect(url_for('index'))
-    
-    status = batch_upload_status[batch_id]
-    return render_template('batch_progress.html', batch_id=batch_id, status=status)
-
 @app.route('/config')
 def get_config():
     """API endpoint to get current configuration"""
@@ -1069,7 +914,12 @@ if __name__ == '__main__':
         logger.info(f"Debug mode: {debug}")
         logger.info(f"Config file: config/config.json")
         
-        app.run(host=host, port=port, debug=debug)
+        if debug:
+            # Local development only: the Flask/Werkzeug reloader.
+            app.run(host=host, port=port, debug=True)
+        else:
+            from waitress import serve
+            serve(app, host=host, port=port, threads=8, ident='photo-uploader')
     except Exception as e:
         logger.error(f"Failed to start server: {e}")
         sys.exit(1)
